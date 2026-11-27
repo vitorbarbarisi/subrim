@@ -23,7 +23,8 @@
   GET  /web/words/<palavra>/frame/<asset>/<linha>.jpg
                                  → o frame com a legenda das Coleções do manager
                                    (640x480; ?full=1 na resolução do vídeo, para
-                                   a tela cheia)
+                                   a tela cheia; ?scale=1.2 fonte da legenda,
+                                   0.6–2.0; ?opaque=1 fundo opaco em vez de 50%)
 
 O Manager da página usa os endpoints ``/mgr/*`` do manager_api, como o client
 desktop.
@@ -364,14 +365,25 @@ def word_frases(word: str) -> dict:
          "portuguese": m["portuguese"]} for m in _matches(word)]}
 
 
-def frame_jpeg(word: str, asset: str, line: int, full: bool = False) -> bytes:
+FRAME_SCALE_MIN, FRAME_SCALE_MAX = 0.6, 2.0   # os do painel das Coleções do manager
+
+
+def frame_jpeg(word: str, asset: str, line: int, full: bool = False,
+               scale: float = 1.0, opaque: bool = False) -> bytes:
     """Frame da frase com a legenda das Coleções do manager.
 
     ``full=False`` é o 640x480 do carrossel (render_preview "r36s"); ``full=True``
     é a resolução original do vídeo, a da tela cheia — como no manager.
+    ``scale``/``opaque`` são os ajustes de leitura da tela cheia: multiplicam a
+    fonte da legenda e da tradução e trocam o fundo de 50% por opaco.
     """
     global _frames_mastered
-    key = (word, asset, line, full)
+    scale = round(min(FRAME_SCALE_MAX, max(FRAME_SCALE_MIN, scale)), 1)
+    style = None
+    if scale != 1.0 or opaque:
+        style = {"top_scale": scale, "bottom_scale": scale,
+                 "top_opaque": opaque, "bottom_opaque": opaque}
+    key = (word, asset, line, full, scale, opaque)
     mastered = word_vocab.mastered_words()
     with _frames_lock:
         if mastered is not _frames_mastered:
@@ -384,7 +396,7 @@ def frame_jpeg(word: str, asset: str, line: int, full: bool = False) -> bytes:
     if m is None:
         raise LookupError(f"{word} não está em {asset}:{line}")
     with _scan_slots:   # render (ffmpeg/OpenCV) também é trabalho pesado
-        img = _cb().render_preview(m, "original" if full else "r36s")
+        img = _cb().render_preview(m, "original" if full else "r36s", style=style)
     if img is None:
         raise LookupError(f"não deu para renderizar {asset}:{line}")
     buf = io.BytesIO()
@@ -435,9 +447,14 @@ def handle_get(h) -> bool:
         elif mf := re.match(r"^/web/words/([^/]+)/frases$", path):
             h._json(200, word_frases(unquote(mf.group(1))))
         elif mj := re.match(r"^/web/words/([^/]+)/frame/([^/]+)/(\d+)\.jpg$", path):
-            full = (parse_qs(h.path.partition("?")[2]).get("full") or ["0"])[0] == "1"
+            qs = parse_qs(h.path.partition("?")[2])
+            full = (qs.get("full") or ["0"])[0] == "1"
+            opaque = (qs.get("opaque") or ["0"])[0] == "1"
+            scale = float((qs.get("scale") or ["1"])[0])   # inválido → 400
+            if scale != scale:   # NaN
+                raise ValueError("scale inválido")
             _send(h, 200, frame_jpeg(unquote(mj.group(1)), unquote(mj.group(2)),
-                                     int(mj.group(3)), full),
+                                     int(mj.group(3)), full, scale, opaque),
                   "image/jpeg", "max-age=600")
         elif path == "/web/manifest.json":
             _send(h, 200, json.dumps(MANIFEST).encode(), "application/manifest+json")
