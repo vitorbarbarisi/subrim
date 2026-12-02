@@ -1,6 +1,7 @@
 """Página web "subrim" (celular/tablet) servida pelo subrim_server.
 
-  GET  /  e  /subrim             → web/subrim.html (Palavras · Jogos · Manager)
+  GET  /  e  /subrim             → web/subrim.html (Palavras · Frases ·
+                                   Jogos · Manager)
   GET  /web/manifest.json        → manifest do "Adicionar à tela inicial"
   GET  /web/icon.png             → subrim_icon.png
   GET  /web/games                → {"games": [{name, created, size, done, total, pct}]}
@@ -25,6 +26,20 @@
                                    (640x480; ?full=1 na resolução do vídeo, para
                                    a tela cheia; ?scale=1.2 fonte da legenda,
                                    0.6–2.0; ?opaque=1 fundo opaco em vez de 50%)
+  GET  /web/frases?seed=S[&after=CURSOR]
+                                 → {total, next, frases: [{asset, line, chinese,
+                                   portuguese, key}]} aba Frases: um frame por
+                                   frase só com palavras dominadas e nota 5 ou
+                                   indefinida, em ordem sorteada pelo seed, em
+                                   lotes; ``next`` é o cursor do próximo (ou null).
+                                   Sem ``after`` relê o warehouse.
+  GET  /web/frases/frame/<asset>/<linha>.jpg
+                                 → o frame, com os mesmos parâmetros de cima
+  POST /web/frases/<asset>/<linha>/vista {chinese}
+                                 → {changed} nota indefinida → 5 nesse frame
+  POST /web/frases/<asset>/<linha>/acerto {chinese}
+                                 → {changed} nota indefinida ou 5 → 6 em todos os
+                                   frames com a mesma frase
 
 O Manager da página usa os endpoints ``/mgr/*`` do manager_api, como o client
 desktop.
@@ -41,6 +56,7 @@ apagado) guarda o progresso em ``dictation/.progress/<bundle>.json``.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import re
@@ -377,28 +393,36 @@ def frame_jpeg(word: str, asset: str, line: int, full: bool = False,
     ``scale``/``opaque`` são os ajustes de leitura da tela cheia: multiplicam a
     fonte da legenda e da tradução e trocam o fundo de 50% por opaco.
     """
+    def find():
+        m = next((m for m in _matches(word) if m["asset"] == asset and m["line_num"] == line), None)
+        if m is None:
+            raise LookupError(f"{word} não está em {asset}:{line}")
+        return m
+    return _render_jpeg((word, asset, line), find, full, scale, opaque)
+
+
+def _render_jpeg(ident: tuple, find, full: bool, scale: float, opaque: bool) -> bytes:
+    """JPEG do match devolvido por ``find()``, passando pelo LRU."""
     global _frames_mastered
     scale = round(min(FRAME_SCALE_MAX, max(FRAME_SCALE_MIN, scale)), 1)
     style = None
     if scale != 1.0 or opaque:
         style = {"top_scale": scale, "bottom_scale": scale,
                  "top_opaque": opaque, "bottom_opaque": opaque}
-    key = (word, asset, line, full, scale, opaque)
+    key = (*ident, full, scale, opaque)
     mastered = word_vocab.mastered_words()
     with _frames_lock:
-        if mastered is not _frames_mastered:
+        if mastered != _frames_mastered:
             _frames.clear()
             _frames_mastered = mastered
         if key in _frames:
             _frames.move_to_end(key)
             return _frames[key]
-    m = next((m for m in _matches(word) if m["asset"] == asset and m["line_num"] == line), None)
-    if m is None:
-        raise LookupError(f"{word} não está em {asset}:{line}")
+    m = find()
     with _scan_slots:   # render (ffmpeg/OpenCV) também é trabalho pesado
         img = _cb().render_preview(m, "original" if full else "r36s", style=style)
     if img is None:
-        raise LookupError(f"não deu para renderizar {asset}:{line}")
+        raise LookupError(f"não deu para renderizar {m['asset']}:{m['line_num']}")
     buf = io.BytesIO()
     img.convert("RGB").save(buf, "JPEG", quality=85)
     data = buf.getvalue()
@@ -407,6 +431,102 @@ def frame_jpeg(word: str, asset: str, line: int, full: bool = False,
         while len(_frames) > FRAME_LRU_MAX:
             _frames.popitem(last=False)
     return data
+
+
+# ── Frases dominadas (aba Frases) ─────────────────────────────────────────────
+NOTA_VISTA = 5
+NOTA_ACERTO = 6
+FRASES_LOTE = 50
+# {(asset, linha): match} de todas as frases só com palavras dominadas, com
+# qualquer nota: um frame já acertado ainda precisa renderizar na página aberta.
+_dominadas: dict[tuple, dict] | None = None
+# Refazer o índice e gravar nota não se intercalam: senão um acerto gravado no
+# meio da varredura sumiria do índice novo.
+_dominadas_lock = threading.RLock()
+
+
+def _dominadas_index(reload: bool = False) -> dict[tuple, dict]:
+    global _dominadas
+    if _dominadas is not None and not reload:
+        return _dominadas
+    with _dominadas_lock:
+        if _dominadas is not None and not reload:
+            return _dominadas
+        mastered = word_vocab.mastered_words(force=True)
+        if not mastered:
+            raise WordApiError("word-api indisponível ou sem palavras dominadas")
+        with _scan_slots:
+            found = _cb().search_mastered(mastered, log_cb=lambda _m: None)
+        for m in found:
+            m["key"] = _cb().clean_chinese_only(m["chinese"])
+        _dominadas = {(m["asset"], m["line_num"]): m for m in found}
+        return _dominadas
+
+
+def _hash(*parts) -> str:
+    return hashlib.md5("\0".join(map(str, parts)).encode("utf-8")).hexdigest()
+
+
+def dominadas_page(seed: str, after: str = "") -> dict:
+    """Um lote de frases. A ordem é o hash de seed+frase e o cursor é esse hash:
+    frases acertadas entre um lote e outro não fazem pular nem repetir nenhuma."""
+    grupos: dict[str, list[dict]] = {}
+    for m in _dominadas_index(reload=not after).values():
+        if m["nota"] in (None, NOTA_VISTA):
+            grupos.setdefault(m["key"], []).append(m)
+    ordem = sorted((_hash(seed, key), key) for key in grupos)
+    resto = [o for o in ordem if o[0] > after]
+    lote = resto[:FRASES_LOTE]
+    frases = []
+    for _, key in lote:
+        m = min(grupos[key], key=lambda m: _hash(seed, m["asset"], m["line_num"]))
+        frases.append({"asset": m["asset"], "line": m["line_num"], "chinese": m["chinese"],
+                       "portuguese": m["portuguese"], "key": key})
+    return {"total": len(ordem), "frases": frases,
+            "next": lote[-1][0] if len(resto) > len(lote) else None}
+
+
+def dominada_jpeg(asset: str, line: int, full: bool = False,
+                  scale: float = 1.0, opaque: bool = False) -> bytes:
+    def find():
+        m = _dominadas_index().get((asset, line))
+        if m is None:
+            raise LookupError(f"frase não encontrada: {asset}:{line}")
+        return m
+    # A frase entra na chave: se os períodos mudarem, a linha vira outra imagem.
+    return _render_jpeg(("", asset, line, find()["chinese"]), find, full, scale, opaque)
+
+
+def _set_nota(matches: list[dict], nota: int, only_from: tuple) -> int:
+    por_asset: dict[str, list[dict]] = {}
+    for m in matches:
+        if m["nota"] in only_from:
+            por_asset.setdefault(m["asset"], []).append(m)
+    changed = 0
+    for asset, ms in por_asset.items():
+        changed += _cb().set_notes(asset, {m["line_num"]: nota for m in ms}, only_from=only_from,
+                                   expect={m["line_num"]: m["chinese"] for m in ms})
+        for m in ms:
+            m["nota"] = nota
+    return changed
+
+
+def frase_vista(asset: str, line: int, chinese: str) -> dict:
+    with _dominadas_lock:
+        m = _dominadas_index().get((asset, line))
+        if m is None or m["chinese"] != chinese:
+            raise LookupError(f"frase não encontrada: {asset}:{line}")
+        return {"changed": _set_nota([m], NOTA_VISTA, (None,))}
+
+
+def frase_acerto(asset: str, line: int, chinese: str) -> dict:
+    """Vale para a frase, não para o frame: as repetidas sobem junto."""
+    with _dominadas_lock:
+        key = _cb().clean_chinese_only(chinese)
+        iguais = [m for m in _dominadas_index().values() if m["key"] == key]
+        if not key or not iguais:
+            raise LookupError(f"frase não encontrada: {asset}:{line}")
+        return {"changed": _set_nota(iguais, NOTA_ACERTO, (None, NOTA_VISTA))}
 
 
 # ── HTTP ──────────────────────────────────────────────────────────────────────
@@ -425,6 +545,15 @@ def _send(h, status: int, data: bytes, ctype: str, cache: str = "no-cache") -> N
     h.send_header("Cache-Control", cache)
     h.end_headers()
     h.wfile.write(data)
+
+
+def _frame_opts(h) -> tuple[bool, float, bool]:
+    """(full, scale, opaque) da query de um frame."""
+    qs = parse_qs(h.path.partition("?")[2])
+    scale = float((qs.get("scale") or ["1"])[0])   # inválido → 400
+    if scale != scale:   # NaN
+        raise ValueError("scale inválido")
+    return (qs.get("full") or ["0"])[0] == "1", scale, (qs.get("opaque") or ["0"])[0] == "1"
 
 
 def handle_get(h) -> bool:
@@ -447,14 +576,14 @@ def handle_get(h) -> bool:
         elif mf := re.match(r"^/web/words/([^/]+)/frases$", path):
             h._json(200, word_frases(unquote(mf.group(1))))
         elif mj := re.match(r"^/web/words/([^/]+)/frame/([^/]+)/(\d+)\.jpg$", path):
-            qs = parse_qs(h.path.partition("?")[2])
-            full = (qs.get("full") or ["0"])[0] == "1"
-            opaque = (qs.get("opaque") or ["0"])[0] == "1"
-            scale = float((qs.get("scale") or ["1"])[0])   # inválido → 400
-            if scale != scale:   # NaN
-                raise ValueError("scale inválido")
             _send(h, 200, frame_jpeg(unquote(mj.group(1)), unquote(mj.group(2)),
-                                     int(mj.group(3)), full, scale, opaque),
+                                     int(mj.group(3)), *_frame_opts(h)),
+                  "image/jpeg", "max-age=600")
+        elif path == "/web/frases":
+            qs = parse_qs(h.path.partition("?")[2])
+            h._json(200, dominadas_page((qs.get("seed") or [""])[0], (qs.get("after") or [""])[0]))
+        elif md := re.match(r"^/web/frases/frame/([^/]+)/(\d+)\.jpg$", path):
+            _send(h, 200, dominada_jpeg(unquote(md.group(1)), int(md.group(2)), *_frame_opts(h)),
                   "image/jpeg", "max-age=600")
         elif path == "/web/manifest.json":
             _send(h, 200, json.dumps(MANIFEST).encode(), "application/manifest+json")
@@ -482,8 +611,12 @@ def handle_post(h, body: dict) -> bool:
         return False
     m = re.match(r"^/web/game/(.+)/progress$", path)
     mw = re.match(r"^/web/words/(.+)/correct$", path)
+    mf = re.match(r"^/web/frases/([^/]+)/(\d+)/(vista|acerto)$", path)
     try:
-        if mw:
+        if mf:
+            marcar = frase_vista if mf.group(3) == "vista" else frase_acerto
+            h._json(200, marcar(unquote(mf.group(1)), int(mf.group(2)), str(body.get("chinese") or "")))
+        elif mw:
             try:
                 amount = int(body.get("amount", 1))
             except (TypeError, ValueError):

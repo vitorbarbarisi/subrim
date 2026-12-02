@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import unicodedata
 from collections import Counter
 from pathlib import Path
@@ -279,7 +280,13 @@ def _backup_once(path: Path) -> None:
         print(f"⚠️  não foi possível criar backup {bak.name}: {e}", flush=True)
 
 
-def set_notes(asset: str, notes: Dict[int, Optional[int]], text: bool = False) -> int:
+# Ler-alterar-gravar o base não pode intercalar: a página web e o manager gravam
+# notas no mesmo processo (subrim_server), em threads diferentes.
+_notes_lock = threading.Lock()
+
+
+def set_notes(asset: str, notes: Dict[int, Optional[int]], text: bool = False,
+              only_from=None, expect: Optional[Dict[int, str]] = None) -> int:
     """Grava notas no base do asset. ``notes`` = ``{line_num: nota|None}``.
 
     Aplica TODAS as edições numa única reescrita e devolve quantas linhas
@@ -300,7 +307,17 @@ def set_notes(asset: str, notes: Dict[int, Optional[int]], text: bool = False) -
 
     A troca final é atômica (``os.replace``), então uma busca lendo em paralelo
     enxerga o arquivo antigo ou o novo, nunca um pela metade.
+
+    ``only_from`` (opcional) são as notas atuais que podem ser substituídas
+    (``None`` = sem nota); linha com outra nota fica como está. ``expect``
+    (opcional) é ``{line_num: frase}``: a linha só é gravada se a frase ainda for
+    essa — protege quem guardou o ``line_num`` antes de os períodos mudarem.
     """
+    with _notes_lock:
+        return _set_notes(asset, notes, text, only_from, expect)
+
+
+def _set_notes(asset, notes, text, only_from, expect) -> int:
     path = active_base_path(asset, text=text)
     if not notes or not path.exists():
         return 0
@@ -324,6 +341,15 @@ def set_notes(asset: str, notes: Dict[int, Optional[int]], text: bool = False) -
             print(f"⚠️  nota ignorada: linha {line_num} de {path.name} tem "
                   f"{len(cols)} coluna(s)", flush=True)
             continue
+
+        if expect is not None and line_num in expect \
+                and cols[3].decode("utf-8", errors="replace") != expect[line_num]:
+            continue
+        if only_from is not None:
+            atual = (parse_nota(cols[NOTA_COL].decode("ascii", errors="replace"))
+                     if len(cols) > NOTA_COL else None)
+            if atual not in only_from:
+                continue
 
         if nota is None:
             if len(cols) <= NOTA_COL:
@@ -613,6 +639,29 @@ def search_comprehensible(log_cb: Optional[Callable[[str], None]] = None,
         results.append(rec)
 
     _log(f"✓ i+1: {len(results)} frase(s) com ≤{max_unknown} palavra(s) desconhecida(s).")
+    return results
+
+
+def search_mastered(mastered, log_cb: Optional[Callable[[str], None]] = None) -> List[dict]:
+    """Frases de vídeo formadas SÓ por palavras de ``mastered`` (com qualquer nota).
+
+    Mais estrita que o i+1 com zero desconhecidas: lá uma entrada nua conta como
+    conhecida; aqui toda palavra do array precisa estar em ``mastered``. O array
+    também precisa cobrir todos os ideogramas da frase — um array incompleto
+    esconderia uma palavra não dominada.
+    """
+    results: List[dict] = []
+    for rec in _scan_bases(log_cb=log_cb):
+        words = [p[0] for p in parse_pinyin_translations(rec["translations_json"])
+                 if word_vocab.is_real_word(p[0])]
+        if not words or not all(w in mastered for w in words):
+            continue
+        hanzi = clean_chinese_only(rec["chinese"])
+        if not hanzi or not set(hanzi) <= set("".join(words)):
+            continue
+        rec["pinyin"] = ""
+        rec["word"] = ""
+        results.append(rec)
     return results
 
 

@@ -143,6 +143,10 @@ pre.log .e { color: var(--err); } pre.log .w { color: var(--warn); } pre.log .o 
 .frases .slide:only-child { flex-basis: 100%; }
 .frases .slide img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .frases .slide { cursor: zoom-in; }
+.frases .slide.feita { outline: 3px solid var(--ok); outline-offset: -3px; }
+.pal.so-frases { gap: 10px; padding-top: 0; }
+.pal.so-frases .frases { border-top: 0; padding-top: 0; margin-top: 0; }
+.pal.so-frases .entry { max-width: 720px; margin-top: 0; }
 
 /* Tela cheia dos frames: cobre a tela mesmo onde não há Fullscreen API (iPhone). */
 .fsv { position: fixed; inset: 0; z-index: 50; background: #000; color: #f1efe8;
@@ -176,6 +180,7 @@ pre.log .e { color: var(--err); } pre.log .w { color: var(--warn); } pre.log .o 
   <div class="brand"><img src="/web/icon.png" alt="">subrim</div>
   <nav>
     <a href="#palavras" data-sec="palavras">📖 Palavras</a>
+    <a href="#frases" data-sec="frases">💬 Frases</a>
     <a href="#jogos" data-sec="jogos">🎮 Jogos</a>
     <a href="#manager" data-sec="manager">🛠️ Manager</a>
   </nav>
@@ -241,7 +246,7 @@ async function getJSON(url, signal) {
 async function postJSON(url, body) {
   var r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
   var j = await r.json().catch(function () { return {}; });
-  if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+  if (!r.ok) { var err = new Error(j.error || ("HTTP " + r.status)); err.status = r.status; throw err; }
   return j;
 }
 // Lê um NDJSON linha a linha; onMsg recebe cada objeto.
@@ -324,7 +329,7 @@ function clearScreen() {
   aborts.forEach(function (a) { a.abort(); }); aborts = [];
   try { speechSynthesis.cancel(); } catch (e) { /* sem TTS */ }
 }
-var SECTIONS = { palavras: "Palavras", jogos: "Jogos", manager: "Manager" };
+var SECTIONS = { palavras: "Palavras", frases: "Frases", jogos: "Jogos", manager: "Manager" };
 function route() {
   var hash = location.hash.replace(/^#/, "") || store("last") || "jogos";
   var parts = hash.split("/"), sec = parts[0];
@@ -335,7 +340,7 @@ function route() {
   $("#title").textContent = SECTIONS[sec];
   if (!wide.matches) setDrawer(false);
   var main = $("#main"); main.textContent = "";
-  ({ palavras: viewPalavras, jogos: viewJogos, manager: viewManager })[sec](main, parts.slice(1));
+  ({ palavras: viewPalavras, frases: viewFrases, jogos: viewJogos, manager: viewManager })[sec](main, parts.slice(1));
   window.scrollTo(0, 0);
 }
 window.addEventListener("hashchange", route);
@@ -420,6 +425,71 @@ function flushCorrect(onResult) {
   return flushing;
 }
 
+// Chama onSeen(k) quando a imagem visível já carregou e ficou 250 ms na tela:
+// vizinho pré-carregado ou frame por onde só se passou não conta como visto.
+function seenWatcher(imgs, getAt, onSeen) {
+  var t = null;
+  function check() {
+    if (!onSeen) return;
+    clearTimeout(t);
+    var k = getAt();
+    t = setTimeout(function () {
+      var img = imgs[k];
+      if (k === getAt() && img && img.getAttribute("src") && img.complete && img.naturalWidth) onSeen(k);
+    }, 250);
+  }
+  check.watch = function (img) { if (onSeen) img.addEventListener("load", function () { if (img === imgs[getAt()]) check(); }); };
+  imgs.forEach(check.watch);
+  return check;
+}
+// Carrossel de frames das abas Palavras e Frases. Só o slide visível e os
+// vizinhos pedem a imagem: cada uma é um render no servidor. Tocar num frame
+// abre a tela cheia. frames: [{src, alt}]; opts: onMove(k, n), onSeen(k), onClose().
+function frameStrip(frames, opts) {
+  var strip = h("div", { class: "strip" }), imgs = [], at = -1;
+  var seen = seenWatcher(imgs, function () { return strip.isConnected ? at : -1; }, opts.onSeen);
+  function step() { return strip.firstChild.offsetWidth + 8; }
+  function add(list) {
+    list.forEach(function (f) {
+      var k = imgs.length;
+      var img = h("img", { alt: f.alt, decoding: "async", fetchpriority: "low", "data-src": f.src });
+      imgs.push(img); seen.watch(img);
+      // click só chega num toque: arrastar o carrossel não gera click.
+      strip.appendChild(h("div", { class: "slide", onclick: function () {
+        openFrameViewer(imgs.map(function (x) { return x.getAttribute("data-src"); }),
+          imgs.map(function (x) { return x.alt; }), k, function (last) {
+            if (!strip.isConnected) return;
+            strip.scrollLeft = last * step();
+            if (opts.onClose) opts.onClose();
+          }, opts.onSeen);
+      } }, img));
+    });
+    if (at >= 0) load();
+  }
+  function load() {
+    for (var j = at - 1; j <= at + 1; j++) {
+      var img = imgs[j];
+      if (img && !img.src) img.src = img.getAttribute("data-src");
+    }
+  }
+  function onScroll() {
+    var k = Math.max(0, Math.min(imgs.length - 1, Math.round(strip.scrollLeft / step())));
+    if (k === at) return;
+    at = k;
+    load();
+    seen();
+    if (opts.onMove) opts.onMove(k, imgs.length);
+  }
+  strip.addEventListener("scroll", onScroll, { passive: true });
+  add(frames);
+  return {
+    el: strip, add: add, start: onScroll,       // start(): depois de o strip entrar na página
+    at: function () { return at; },
+    slide: function (k) { return strip.children[k]; },
+    goTo: function (k) { strip.scrollTo({ left: k * step(), behavior: "smooth" }); }
+  };
+}
+
 // Tela cheia dos frames. Usa a Fullscreen API quando existe (Android) e, onde
 // não existe (iPhone), a sobreposição fixa já cobre a tela. Mostra primeiro o
 // 640x480 do carrossel (já em cache) e troca pelo frame na resolução do vídeo
@@ -434,7 +504,7 @@ function fsvPrefs() {
   if (!(scale >= FSV_SCALE_MIN && scale <= FSV_SCALE_MAX)) scale = 1;
   return { scale: Math.round(scale * 10) / 10, opaque: p.opaque === true };
 }
-function openFrameViewer(srcs, alts, start, onClose) {
+function openFrameViewer(srcs, alts, start, onClose, onSeen) {
   if (closeFrameViewer) closeFrameViewer(true);
   if (document.activeElement && document.activeElement.blur) document.activeElement.blur();   // some o teclado
   var pos = h("span");
@@ -455,6 +525,7 @@ function openFrameViewer(srcs, alts, start, onClose) {
   var overflow = document.body.style.overflow;
   document.body.style.overflow = "hidden";
   var at = -1, closed = false, wentFull = false;
+  var seen = seenWatcher(imgs, function () { return closed ? -1 : at; }, onSeen);
 
   function query() {
     return "?full=1" + (prefs.scale !== 1 ? "&scale=" + prefs.scale.toFixed(1) : "") + (prefs.opaque ? "&opaque=1" : "");
@@ -482,6 +553,7 @@ function openFrameViewer(srcs, alts, start, onClose) {
     at = k;
     showPos();
     loadAround();
+    seen();
   }
   // Cada toque salva na hora; o frame só é pedido de novo quando os toques param.
   var restyle = null;
@@ -622,8 +694,7 @@ async function viewPalavras(main) {
   }
 
   // Carrossel com os frames das frases que têm a palavra, com a legenda das
-  // Coleções do manager (renderizada no servidor). Só o slide visível e os
-  // vizinhos pedem a imagem: cada uma é um render no servidor.
+  // Coleções do manager (renderizada no servidor).
   // Nunca bloqueia a página: ninguém espera por loadFrases, a busca só sai
   // depois de a palavra ficar 300 ms na tela (passar palavras rápido não
   // dispara uma varredura do warehouse por palavra) e a anterior é abortada.
@@ -652,36 +723,14 @@ async function viewPalavras(main) {
     if (token !== frasesToken || !main.isConnected) return;   // já trocou de palavra
     if (!frases.length) { frasesBody.replaceChildren(h("div", { class: "msg" }, "Nenhuma frase com " + word + ".")); return; }
     var base = "/web/words/" + encodeURIComponent(word) + "/frame/";
-    var imgs = frases.map(function (f) {
-      return h("img", { alt: f.chinese + " — " + f.portuguese, decoding: "async", fetchpriority: "low",
-        "data-src": base + encodeURIComponent(f.asset) + "/" + f.line + ".jpg" });
+    var car = frameStrip(frases.map(function (f) {
+      return { src: base + encodeURIComponent(f.asset) + "/" + f.line + ".jpg", alt: f.chinese + " — " + f.portuguese };
+    }), {
+      onMove: function (k, n) { frasesPos.textContent = n > 1 ? (k + 1) + " / " + n : ""; },
+      onClose: function () { input.focus({ preventScroll: true }); }
     });
-    var strip = h("div", { class: "strip" }, imgs.map(function (img, k) {
-      // click só chega num toque: arrastar o carrossel não gera click.
-      return h("div", { class: "slide", onclick: function () {
-        openFrameViewer(imgs.map(function (x) { return x.getAttribute("data-src"); }),
-          imgs.map(function (x) { return x.alt; }), k, function (last) {
-            if (!strip.isConnected) return;
-            strip.scrollLeft = last * (strip.firstChild.offsetWidth + 8);
-            input.focus({ preventScroll: true });
-          });
-      } }, img);
-    }));
-    frasesBody.replaceChildren(strip);
-    var at = -1;
-    function onScroll() {
-      var w = strip.firstChild.offsetWidth + 8;
-      var k = Math.max(0, Math.min(imgs.length - 1, Math.round(strip.scrollLeft / w)));
-      if (k === at) return;
-      at = k;
-      frasesPos.textContent = imgs.length > 1 ? (k + 1) + " / " + imgs.length : "";
-      for (var j = k - 1; j <= k + 1; j++) {
-        var img = imgs[j];
-        if (img && !img.src) img.src = img.getAttribute("data-src");
-      }
-    }
-    strip.addEventListener("scroll", onScroll, { passive: true });
-    onScroll();
+    frasesBody.replaceChildren(car.el);
+    car.start();
   }
   function go(d) { i = (i + d + words.length) % words.length; show(); }
 
@@ -728,6 +777,162 @@ async function viewPalavras(main) {
   show();
   flushCorrect(onServer);
   timers.push(setInterval(function () { flushCorrect(onServer).then(drawCount); }, 15000));
+}
+
+// ── Frases ───────────────────────────────────────────────────────────────────
+// Frames cujas frases só têm palavras dominadas e nota 5 ou indefinida. Ver o
+// frame grava 5; escrever a frase grava 6, e ela some na próxima carga.
+// Só ideogramas contam na comparação (os ranges do clean_chinese_only).
+function hanziOnly(t) { return t.replace(/[^\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/g, ""); }
+// Acertos ainda não gravados, como os de Palavras: entram aqui ANTES do POST.
+function frPending() { return store("fr.pending") || []; }
+var frFlushing = null;
+function frFlush() {
+  if (frFlushing) return frFlushing;
+  frFlushing = (async function () {
+    for (var f; (f = frPending()[0]);) {
+      try {
+        await postJSON("/web/frases/" + encodeURIComponent(f.asset) + "/" + f.line + "/acerto", { chinese: f.chinese });
+      } catch (e) {
+        if (e.status !== 400 && e.status !== 404) break;   // rede/servidor fora: tenta de novo depois
+        toast("Acerto descartado: " + f.chinese + " (" + e.message + ")");
+      }
+      store("fr.pending", frPending().filter(function (x) { return x.key !== f.key; }));
+    }
+  })().finally(function () { frFlushing = null; });
+  return frFlushing;
+}
+function frHoje(add) {
+  var d = new Date().toDateString(), s = store("fr.hoje");
+  var n = (s && s.d === d ? s.n : 0) + (add || 0);
+  if (add) store("fr.hoje", { d: d, n: n });
+  return n;
+}
+
+async function viewFrases(main) {
+  var box = h("div", { class: "empty" }, "Carregando…");
+  main.appendChild(box);
+  var seed = Math.random().toString(36).slice(2), ctl = new AbortController();
+  aborts.push(ctl);
+  function page(after) {
+    return getJSON("/web/frases?seed=" + seed + (after ? "&after=" + after : ""), ctl.signal);
+  }
+  // Acerto na fila ainda não tem nota 6 no arquivo, mas já foi feito.
+  function naoFeitas(list) {
+    var p = frPending().map(function (x) { return x.key; });
+    return list.filter(function (f) { return p.indexOf(f.key) < 0; });
+  }
+  var frases = [], next, total;
+  try {
+    await frFlush();
+    do {
+      var r = await page(next);
+      if (total == null) total = r.total - frPending().length;
+      frases = naoFeitas(r.frases); next = r.next;
+    } while (!frases.length && next);
+  } catch (e) {
+    if (e.name !== "AbortError") box.textContent = "Não deu para carregar as frases: " + e.message;
+    return;
+  }
+  if (!box.isConnected) return;               // trocou de tela enquanto carregava
+  if (!frases.length) { box.textContent = "Nenhuma frase para treinar."; return; }
+  box.remove();
+
+  var auto = store("pal.autosound") === true;
+  var feitas = {}, vistas = {}, more = null;
+  var pos = h("div", { class: "pos" });
+  var input = h("input", { type: "text", placeholder: "Digite a frase", lang: "zh-Hant",
+    autocomplete: "off", autocapitalize: "off", autocorrect: "off", spellcheck: "false", enterkeyhint: "done" });
+  var snd = h("button", { class: "iconbtn snd" + (auto ? " auto" : ""), "aria-label": "Tocar a frase" },
+    ["🔊", h("span", { class: "sdot" })]);
+  var count = h("div", { class: "count" });
+
+  function frames(list) {
+    return list.map(function (f) {
+      return { src: "/web/frases/frame/" + encodeURIComponent(f.asset) + "/" + f.line + ".jpg",
+               alt: f.chinese + " — " + f.portuguese };
+    });
+  }
+  function cur() { return frases[car.at()]; }
+  function drawCount() {
+    var n = frHoje(), p = frPending().length;
+    count.textContent = n + (n === 1 ? " acerto hoje" : " acertos hoje") +
+      (p ? " · " + p + " pendente" + (p > 1 ? "s" : "") : "");
+  }
+  function clearInput() { input.value = ""; input.classList.remove("ok"); }
+  function loadMore() {
+    if (more || !next) return;
+    more = page(next).then(function (r) {
+      next = r.next;
+      var novas = naoFeitas(r.frases);
+      frases = frases.concat(novas);
+      car.add(frames(novas));
+    }).catch(function () { /* tenta de novo no próximo movimento */ }).finally(function () { more = null; });
+  }
+  var car = frameStrip(frames(frases), {
+    onMove: function (k, n) {
+      pos.textContent = (k + 1) + " / " + Math.max(total, n);
+      clearInput();
+      if (k >= n - 10) loadMore();
+    },
+    onSeen: function (k) {
+      var f = frases[k];
+      if (vistas[f.key] || feitas[f.key]) return;
+      vistas[f.key] = true;
+      postJSON("/web/frases/" + encodeURIComponent(f.asset) + "/" + f.line + "/vista", { chinese: f.chinese })
+        .catch(function () { delete vistas[f.key]; });
+    },
+    onClose: function () { input.focus({ preventScroll: true }); }
+  });
+  main.appendChild(h("div", { class: "pal so-frases" }, [
+    h("div", { class: "frases" }, [pos, car.el]),
+    h("div", { class: "entry" }, [input, snd]),
+    count
+  ]));
+  car.start();
+
+  // Próxima não feita para a frente; no fim, volta às que ficaram para trás.
+  function advance() {
+    var n = frases.length;
+    for (var d = 1; d < n; d++) {
+      var k = (car.at() + d) % n;
+      if (!feitas[frases[k].key]) { clearInput(); car.goTo(k); return; }
+    }
+    toast(next ? "Carregando mais frases…" : "Todas as frases feitas!");
+  }
+  var busy = false;
+  function check() {
+    var f = cur();
+    if (busy || hanziOnly(input.value) !== f.key) return;
+    busy = true;
+    input.classList.add("ok");
+    if (!feitas[f.key]) {
+      feitas[f.key] = true;
+      store("fr.pending", frPending().concat([{ asset: f.asset, line: f.line, chinese: f.chinese, key: f.key }]));
+      frHoje(1);
+      car.slide(car.at()).classList.add("feita");
+      drawCount();
+      frFlush().then(drawCount);
+    }
+    if (auto) speak(f.chinese);
+    setTimeout(function () { busy = false; if (input.isConnected && cur() === f) advance(); }, 450);
+  }
+  input.addEventListener("input", function (e) { if (!e.isComposing) check(); });
+  input.addEventListener("compositionend", function () { setTimeout(check, 0); });
+  input.addEventListener("keydown", function (e) {
+    if (input.value || (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return;
+    e.preventDefault();
+    car.goTo(Math.max(0, Math.min(frases.length - 1, car.at() + (e.key === "ArrowRight" ? 1 : -1))));
+  });
+  longPress(snd, function () {
+    auto = !auto; store("pal.autosound", auto);
+    snd.classList.toggle("auto", auto);
+    toast("Som automático " + (auto ? "ligado" : "desligado"));
+  }, function () { speak(cur().chinese); input.focus({ preventScroll: true }); });
+
+  drawCount();
+  input.focus({ preventScroll: true });
+  timers.push(setInterval(function () { frFlush().then(drawCount); }, 15000));
 }
 
 // ── Jogos ────────────────────────────────────────────────────────────────────
