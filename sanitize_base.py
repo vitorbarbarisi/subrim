@@ -556,7 +556,9 @@ Funcionamento:
     # Constrói o caminho para o diretório
     source_dir = Path('assets') / args.directory
 
-    # Procura pelo arquivo base (pode ser base.txt ou *_zht_secs_base.txt)
+    # Procura pelo arquivo base (pode ser base.txt, *_zht_secs_base.txt ou
+    # <asset>_base.txt — o nome do warehouse, quando o base é trazido de volta
+    # para reprocessar o episódio)
     base_file = None
 
     # Primeiro tenta encontrar base.txt
@@ -567,6 +569,8 @@ Funcionamento:
         for file_path in source_dir.glob('*zht*_secs_base.txt'):
             base_file = file_path
             break
+        if base_file is None and (source_dir / f'{args.directory}_base.txt').exists():
+            base_file = source_dir / f'{args.directory}_base.txt'
 
     print("🧹 Sanitize Base - Limpeza de caracteres especiais", flush=True)
     print("=" * 55)
@@ -579,7 +583,8 @@ Funcionamento:
 
     # Verifica se encontrou algum arquivo base
     if not base_file or not base_file.exists():
-        print(f"❌ Erro: Arquivo base.txt ou *_zht_secs_base.txt não encontrado em {source_dir}")
+        print(f"❌ Erro: Arquivo base.txt, *_zht_secs_base.txt ou {args.directory}_base.txt "
+              f"não encontrado em {source_dir}")
         return 1
 
     print(f"📄 Arquivo base encontrado: {base_file.name}", flush=True)

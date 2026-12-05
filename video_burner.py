@@ -309,15 +309,21 @@ class VideoBurner:
         # Phase 1: Subtitle processing.
         # O processor gera o base.txt a partir do SRT (e é idempotente: retoma um
         # base parcial). Só pulamos o processor quando NÃO há SRT e já existe um
-        # base — caso de um base.txt fornecido manualmente, sem legenda de origem.
+        # base — caso de um base.txt fornecido manualmente, sem legenda de origem —
+        # ou quando o base está no formato do warehouse (<asset>_base.txt): é um
+        # base completo trazido de volta para reprocessar, e o processor não o
+        # reconhece (procura *secs_base.txt), então refaria tudo via LLM.
         # sanitize_base e adjust_base_times sempre rodam (são normalizações do base).
         self.log(f"Fase 1: Processamento de legendas para {dir_name}")
 
         srt_present = bool(list(directory.glob("*.srt")) + list(directory.glob("*.vtt")))
         has_base    = bool(list(directory.glob("*base.txt")))
-        skip_processor = has_base and not srt_present and not force
+        wh_base     = (directory / f"{dir_name}_base.txt").exists()
+        skip_processor = not force and (wh_base or (has_base and not srt_present))
 
-        if skip_processor:
+        if skip_processor and wh_base:
+            self.log(f"  {dir_name}_base.txt (do warehouse) já existe — pulando apenas o processor")
+        elif skip_processor:
             self.log(f"  Sem SRT e base.txt já existe — pulando apenas o processor")
         else:
             if not self.run_script("processor.py", dir_name):
