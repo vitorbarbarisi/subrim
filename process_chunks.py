@@ -108,6 +108,11 @@ def _ffmpeg_error(stderr: str, limit: int = 600) -> str:
     return out if len(out) <= limit else out[:limit] + " …"
 
 
+# Áudio dos chunks sempre AAC 48 kHz estéreo: os chunks com pausas já saem assim
+# (aformat do filtergraph) e o merge junta tudo com -c copy, então a taxa não
+# pode depender da fonte (o _chromecast.mp4 remuxado mantém, ex., 44.1 kHz).
+
+
 def _cut_only(source: Path, start: float, dur: float, out: Path) -> bool:
     """Corta o segmento (sem legenda) — fallback quando não há/falha o drawtext.
 
@@ -116,7 +121,8 @@ def _cut_only(source: Path, start: float, dur: float, out: Path) -> bool:
     cmd = [
         'ffmpeg', '-ss', str(start), '-i', str(source), '-t', str(dur),
         '-c:v', 'libx264', '-crf', '20', '-preset', 'fast', '-pix_fmt', 'yuv420p',
-        '-c:a', 'aac', '-movflags', '+faststart', '-y', str(out),
+        '-c:a', 'aac', '-ar', '48000', '-ac', '2',
+        '-movflags', '+faststart', '-y', str(out),
     ]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
@@ -145,7 +151,8 @@ def _cut_and_burn(source: Path, start: float, dur: float,
         '-filter_complex', drawtext_filters,
         '-map', '[v]', '-map', '0:a',
         '-c:v', 'libx264', '-crf', '20', '-preset', 'fast', '-pix_fmt', 'yuv420p',
-        '-c:a', 'aac', '-movflags', '+faststart', '-y', str(out),
+        '-c:a', 'aac', '-ar', '48000', '-ac', '2',
+        '-movflags', '+faststart', '-y', str(out),
     ]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:

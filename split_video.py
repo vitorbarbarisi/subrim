@@ -37,9 +37,45 @@ def find_mp4_file(directory: Path) -> Path:
     return mp4_files[0]
 
 
+def probe_streams(video: Path) -> Dict:
+    """Codec/formato do 1º stream de vídeo e de áudio (ffprobe). {} se falhar."""
+    try:
+        r = subprocess.run(
+            ['ffprobe', '-v', 'error', '-show_entries',
+             'stream=codec_type,codec_name,pix_fmt,width,height', '-of', 'json', str(video)],
+            capture_output=True, text=True, check=True)
+        info = {}
+        for st in json.loads(r.stdout).get('streams', []):
+            kind = st.get('codec_type')
+            if kind in ('video', 'audio') and kind not in info:
+                info[kind] = st
+        return info
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def is_cast_compatible(info: Dict) -> bool:
+    """True se o vídeo já serve como fonte do corte+queima sem re-encode:
+    H.264 8-bit 4:2:0 até 1080p (o que a conversão produziria)."""
+    v = info.get('video') or {}
+    try:
+        w, h = int(v.get('width') or 0), int(v.get('height') or 0)
+    except (TypeError, ValueError):
+        return False
+    return (v.get('codec_name') == 'h264' and v.get('pix_fmt') == 'yuv420p'
+            and 0 < w <= 1920 and 0 < h <= 1080)
+
+
 def convert_to_chromecast_format(input_video: Path, output_video: Path) -> bool:
     """
     Converte vídeo para formato compatível com Chromecast.
+
+    Este arquivo é só a FONTE do corte+queima (process_chunks re-encoda cada
+    chunk com libx264/AAC). Se o original já é H.264 yuv420p ≤1080p, um remux
+    (cópia dos streams, segundos) basta; o re-encode completo — serial e o
+    maior gargalo do pipeline no servidor Linux, sem VideoToolbox — fica só
+    para fontes fora disso (4K, HEVC/VP9/AV1, 10-bit). CHROMECAST_FORCE_TRANSCODE=1
+    força o re-encode.
 
     Args:
         input_video: Vídeo original
@@ -66,8 +102,22 @@ def convert_to_chromecast_format(input_video: Path, output_video: Path) -> bool:
     temp_video = output_video.with_name(f"{output_video.stem}_temp{os.getpid()}{output_video.suffix}")
 
     audio_args = ['-c:a', 'aac', '-b:a', '128k', '-ar', '48000']
-    common_tail = ['-pix_fmt', 'yuv420p', '-movflags', '+faststart',
-                   '-progress', 'pipe:1', '-nostats', '-y', str(temp_video)]
+    progress_tail = ['-movflags', '+faststart',
+                     '-progress', 'pipe:1', '-nostats', '-y', str(temp_video)]
+    common_tail = ['-pix_fmt', 'yuv420p', *progress_tail]
+
+    info = probe_streams(input_video)
+    force = os.environ.get("CHROMECAST_FORCE_TRANSCODE", "").strip() == "1"
+    remux = not force and is_cast_compatible(info)
+    audio_copy = (info.get('audio') or {}).get('codec_name') == 'aac'
+    # Remux: só o 1º vídeo e o 1º áudio (sem legendas/dados embutidos).
+    cmd_remux = [
+        'ffmpeg', '-i', str(input_video),
+        '-map', '0:v:0', '-map', '0:a:0?', '-dn', '-sn',
+        '-c:v', 'copy',
+        *(['-c:a', 'copy'] if audio_copy else audio_args),
+        *progress_tail,
+    ]
 
     # Este arquivo é INTERMEDIÁRIO (re-encodado de novo na queima), então usamos
     # o encoder de hardware (VideoToolbox): ~2.7× mais rápido no decode+encode 4K,
@@ -118,13 +168,26 @@ def convert_to_chromecast_format(input_video: Path, output_video: Path) -> bool:
         return rc
 
     try:
-        print("   🔄 Processando (VideoToolbox/HW)...", flush=True)
-        rc = _run(cmd_hw)
+        rc = 1
+        if remux:
+            v = info['video']
+            print(f"   ⚡ Fonte já compatível ({v['codec_name']} {v['width']}x{v['height']} "
+                  f"{v['pix_fmt']}) — remux sem re-encode"
+                  + ("" if audio_copy else ", áudio → AAC"), flush=True)
+            rc = _run(cmd_remux)
+            if rc != 0:
+                print("\n   ↩️  Remux falhou — re-encodando...", flush=True)
+        if rc != 0 and sys.platform == 'darwin':
+            # VideoToolbox só existe no macOS; no Linux iria falhar à toa.
+            print("   🔄 Processando (VideoToolbox/HW)...", flush=True)
+            rc = _run(cmd_hw)
+            if rc != 0:
+                print("\n   ↩️  Fallback para libx264 (software)...", flush=True)
         if rc != 0:
-            print("\n   ↩️  Fallback para libx264 (software)...", flush=True)
+            print("   🔄 Processando (libx264)...", flush=True)
             rc = _run(cmd_sw)
         if rc != 0:
-            print("\n❌ Erro na conversão (HW e software falharam)")
+            print("\n❌ Erro na conversão (remux, HW e software falharam)")
             if temp_video.exists():
                 temp_video.unlink()
             return False
@@ -788,17 +851,11 @@ Requisitos:
             print(f"📁 Arquivo final: {chromecast_output.name}")
             return 0
 
-        if dest_mp4.exists():
-            print(f"\n📋 Cópia do vídeo já existe: {dest_mp4.name}")
-            print("⏭️  Pulando cópia")
-        else:
-            print("\n📋 Copiando vídeo...")
-            shutil.copy2(mp4_file, dest_mp4)
-            print("✅ Vídeo copiado")
-
-        # Step 4: Convert to Chromecast format (only if doesn't exist)
+        # Step 3/4: converte direto do original (sem copiar GBs para o _sub
+        # só para apagar depois). Uma cópia de execução antiga é reaproveitada.
+        conv_input = dest_mp4 if dest_mp4.exists() else mp4_file
         print("\n📱 Convertendo para Chromecast...")
-        if convert_to_chromecast_format(dest_mp4, chromecast_output):
+        if convert_to_chromecast_format(conv_input, chromecast_output):
             print("✅ Vídeo compatível com Chromecast criado")
 
             # Remove the original copy (keep only the Chromecast version)
